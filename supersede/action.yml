@@ -1,0 +1,28 @@
+name: Supersede older runs
+description: >
+  Cancels the default branch's older runs of the calling workflow that a newer
+  push has made redundant, so that scarce macOS runners go to runs somebody
+  will look at. Leaves alone a run that may release and one whose macOS work
+  has started.
+
+inputs:
+  version-file:
+    description: The file whose version decides a release.
+    default: Cargo.toml
+  version-pattern:
+    description: Extended regular expression for the version's line in that file.
+    default: "^version = "
+  dry-run:
+    description: Say what would be cancelled without cancelling it.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION_FILE: ${{ inputs.version-file }}
+        VERSION_PATTERN: ${{ inputs.version-pattern }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: bash "$GITHUB_ACTION_PATH/supersede.sh"

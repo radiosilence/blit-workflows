@@ -19,3 +19,26 @@ Composite action that signs Mach-O binaries in place with a Developer ID and not
 ```
 
 It fails when a secret is empty rather than shipping an unsigned binary, so gate the step to events that have the secrets (pushes to the default branch, not pull requests from forks).
+
+## `supersede`
+
+Composite action that cancels the default branch's older runs of the calling workflow when a newer push has made them redundant. The account has few macOS runners, and without this a burst of merges queues every intermediate commit's builds ahead of the latest one's.
+
+It keeps a run whose commit changes the version, or is titled `release: `, since that run may release; one whose macOS jobs have started, since cancelling it wastes the slowest work; and any run it cannot look up. Give it a job of its own, so that only that job holds a token that can cancel runs:
+
+```yaml
+supersede:
+  name: Supersede older runs
+  runs-on: ubuntu-latest
+  timeout-minutes: 5
+  if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+  permissions:
+    actions: write
+    contents: read
+  steps:
+    - uses: radiosilence/blit-workflows/supersede@<sha>
+```
+
+The version is the first line of `Cargo.toml` that starts with `version = `; `version-file` and `version-pattern` say otherwise. `dry-run: true` only reports.
+
+The calling workflow must run what a cancelled run would have: either everything on each push, or whatever changed since the last commit whose run passed.
