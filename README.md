@@ -42,3 +42,29 @@ supersede:
 The version is the first line of `Cargo.toml` that starts with `version = `; `version-file` and `version-pattern` say otherwise. `dry-run: true` only reports.
 
 The calling workflow must run what a cancelled run would have: either everything on each push, or whatever changed since the last commit whose run passed.
+
+## `main-red`
+
+Reusable workflow that opens an issue labelled `main-red` when a workflow fails on `main`, and closes it when one passes. There is one issue for each time `main` breaks, however many runs fail before it is fixed, so automation can start from the issue being opened. A run is ignored once `main` has a newer commit.
+
+```yaml
+name: Main red
+
+on:
+  workflow_run:
+    workflows: [CI/CD]
+    branches: [main]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    uses: radiosilence/blit-workflows/.github/workflows/main-red.yml@<sha>
+```
+
+Name one workflow: a pass of any closes the issue.
