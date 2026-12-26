@@ -1,0 +1,56 @@
+name: Main red
+
+# Keeps one issue labelled `main-red` open in the calling repository while its
+# main is failing. See the README.
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  report:
+    name: Report main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The caller's `branches: [main]` also matches a fork's branch of that name.
+    if: github.event.workflow_run.event != 'pull_request'
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Open or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+        run: |
+          if [ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$SHA" ]; then
+            echo "main has moved on from $SHA, whose own run will report"
+            exit 0
+          fi
+          issue=$(gh issue list --label main-red --state open --json number --jq '.[0].number // empty')
+          case $CONCLUSION in
+          success)
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --comment "$WORKFLOW passed on main at $SHA: $RUN_URL"
+            fi
+            ;;
+          failure | timed_out)
+            if [ -n "$issue" ]; then
+              echo "#$issue is already open"
+              exit 0
+            fi
+            jobs=$(gh run view "$RUN_ID" --json jobs \
+              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "- [\(.name)](\(.url))"')
+            gh label create main-red --color B60205 --description "main is failing" --force
+            printf '%s failed on main at %s: %s\n\nFailed jobs:\n\n%s\n\nThis issue closes when main passes.\n' \
+              "$WORKFLOW" "$SHA" "$RUN_URL" "$jobs" |
+              gh issue create --title "main is failing: $WORKFLOW" --label main-red --body-file -
+            ;;
+          esac
