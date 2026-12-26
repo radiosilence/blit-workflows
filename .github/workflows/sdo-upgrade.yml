@@ -1,0 +1,320 @@
+name: sdo upgrade
+
+# Runs `sdo upgrade` in the calling repository, opens a pull request with what
+# it changes and merges that once its checks have passed. See the README.
+#
+# An upgrade compiles the new releases, which runs their build scripts. That
+# happens in `upgrade`, whose token can only read; `propose` holds the app's
+# token and runs nothing from the repository or its dependencies.
+
+on:
+  workflow_call:
+    inputs:
+      check:
+        description: The check that has to pass before the pull request is merged, by its name
+        type: string
+        required: true
+      command:
+        description: Run in the repository after the upgrade, for what it generates from the crates
+        type: string
+        default: ""
+      app-client-id:
+        description: The client ID of the GitHub App that opens and merges the pull request
+        type: string
+        required: true
+    secrets:
+      app-private-key:
+        description: A private key of that app
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: sdo-upgrade
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    name: Upgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    outputs:
+      outcome: ${{ steps.upgrade.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      # sdo's own latest release, on the day it is out and whichever the
+      # repository pins. mise asks GitHub for it, which needs a token to be
+      # answered, and the step below gets none.
+      - name: Install the latest sdo
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+          MISE_MINIMUM_RELEASE_AGE: "0"
+          MISE_USE_VERSIONS_HOST: "false"
+        run: |
+          sdo=$(mise x github:radiosilence/sando@latest -- which sdo)
+          "$sdo" --version
+          dirname "$sdo" >> "$GITHUB_PATH"
+      # `outcome` is `current`, `upgraded` or `failed`. The step itself fails
+      # only when it could not tell what is behind, as when a registry is away.
+      - name: Upgrade
+        id: upgrade
+        env:
+          CARGO_TERM_COLOR: never
+          COMMAND: ${{ inputs.command }}
+          NO_COLOR: "1"
+          OUT: ${{ runner.temp }}/sdo-upgrade
+        run: |
+          mkdir "$OUT"
+          sdo upgrade --check > "$OUT/behind.txt" && status=0 || status=$?
+          cat "$OUT/behind.txt"
+          case $status in
+          0) outcome=current ;;
+          3)
+            if { sdo upgrade && bash -euo pipefail -c "$COMMAND"; } 2>&1 | tee "$OUT/log.txt"; then
+              outcome=upgraded
+              git add --all
+              git diff --cached --binary > "$OUT/upgrade.patch"
+            else
+              outcome=failed
+            fi
+            ;;
+          *)
+            echo "::error::sdo upgrade --check failed ($status)"
+            exit 1
+            ;;
+          esac
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdo-upgrade
+          path: ${{ runner.temp }}/sdo-upgrade
+          retention-days: 7
+
+  # One issue for as long as the upgrade fails, with the latest error in it.
+  report:
+    name: Report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: upgrade
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sdo-upgrade
+          path: ${{ runner.temp }}/sdo-upgrade
+      - name: Open, update or close the issue
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ runner.temp }}/sdo-upgrade
+          OUTCOME: ${{ needs.upgrade.outputs.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue=$(gh issue list --label sdo-upgrade --state open --json number --jq '.[0].number // empty')
+          if [ "$OUTCOME" != failed ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --comment "The upgrade no longer fails: $RUN_URL"
+            fi
+            exit 0
+          fi
+          # Indented, so that nothing in it can end the block or be Markdown.
+          # An issue holds 65536 characters, and the error is at the end.
+          block() { tr -d '\000-\010\013-\037' | sed 's/^/    /'; }
+          {
+            # shellcheck disable=SC2016 # Markdown, not a command
+            printf '`sdo upgrade`, or the command after it, failed on `main`: %s\n\n' "$RUN_URL"
+            printf 'Behind:\n\n'
+            head -c 5000 "$OUT/behind.txt" | block
+            printf '\nThe end of what it said:\n\n'
+            tail -n 150 "$OUT/log.txt" | tail -c 30000 | block
+            # shellcheck disable=SC2016
+            printf '\nTo finish it, run `sdo upgrade` on a branch and mend what it leaves. This issue is updated by each run and closes when one succeeds.\n'
+          } > body.md
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file body.md
+          else
+            gh label create sdo-upgrade --color FBCA04 --description "sdo upgrade is failing" --force
+            gh issue create --title "sdo upgrade is failing" --label sdo-upgrade --body-file body.md
+          fi
+
+  propose:
+    name: Propose and merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    needs: upgrade
+    if: needs.upgrade.outputs.outcome == 'upgraded'
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      statuses: read
+    env:
+      BRANCH: sdo-upgrade
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sdo-upgrade
+          path: ${{ runner.temp }}/sdo-upgrade
+      # A pull request that GITHUB_TOKEN opens starts no checks, and a merge
+      # that it makes starts nothing on main.
+      - name: Take the app's token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update the pull request
+        id: pr
+        env:
+          APP: ${{ steps.app.outputs.app-slug }}[bot]
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          OUT: ${{ runner.temp }}/sdo-upgrade
+        run: |
+          git apply --index "$OUT/upgrade.patch"
+          if ! git diff --cached --quiet -- .github; then
+            echo "::error::the upgrade changes .github, which is for a person to do"
+            exit 1
+          fi
+          # `Cargo.lock: askamastar 0.8.0 -> 0.9.0`, once for each crate.
+          moved=$(sed -nE 's/^.*: ([a-z_-]+) [^ ]+ -> ([^ ]+)$/\1 \2/p' "$OUT/behind.txt" | sort -u | paste -sd , - | sed 's/,/, /g')
+          title="Upgrade to $moved"
+
+          # A branch of a fork can have the same name.
+          last=$(gh pr list --head "$BRANCH" --state all --json number,state,title,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not))[0] // empty')
+          state=$(jq -r '.state // empty' <<< "$last")
+          if [ "$state" = CLOSED ] && [ "$(jq -r .title <<< "$last")" = "$title" ]; then
+            echo "::notice::this upgrade was closed without merging, in #$(jq .number <<< "$last")"
+            exit 0
+          fi
+
+          base=$(git rev-parse HEAD)
+          tree=$(git write-tree)
+          head=$(gh api "repos/$GH_REPO/git/matching-refs/heads/$BRANCH" \
+            --jq '.[] | select(.ref == "refs/heads/" + env.BRANCH) | .object.sha')
+          if [ -n "$head" ]; then
+            others=$(gh api "repos/$GH_REPO/compare/$base...$head" \
+              --jq '[.commits[] | select(.author.login != env.APP)] | length')
+            if [ "$others" != 0 ]; then
+              echo "::notice::$BRANCH has commits that are not this job's, so it is left to whoever made them"
+              exit 0
+            fi
+          fi
+
+          if [ -n "$head" ] && [ "$(gh api "repos/$GH_REPO/git/commits/$head" --jq '.tree.sha + " " + .parents[0].sha')" = "$tree $base" ]; then
+            sha=$head
+          else
+            # Through the API, which signs what an app commits.
+            git diff-index --cached --no-renames --no-abbrev -z HEAD |
+              while IFS= read -r -d '' change && IFS= read -r -d '' path; do
+                read -r old new _ blob status <<< "${change#:}"
+                if [ "$status" = D ]; then
+                  jq -n --arg path "$path" --arg mode "$old" '{$path, $mode, type: "blob", sha: null}'
+                else
+                  sha=$(git cat-file blob "$blob" | base64 | tr -d '\n' | jq -Rs '{content: ., encoding: "base64"}' |
+                    gh api "repos/$GH_REPO/git/blobs" --input - --jq .sha)
+                  jq -n --arg path "$path" --arg mode "$new" --arg sha "$sha" '{$path, $mode, type: "blob", $sha}'
+                fi
+              done |
+              jq -s --arg base "$(git rev-parse 'HEAD^{tree}')" '{base_tree: $base, tree: .}' > tree.json
+            made=$(gh api "repos/$GH_REPO/git/trees" --input tree.json --jq .sha)
+            if [ "$made" != "$tree" ]; then
+              echo "::error::GitHub made the tree $made of the upgrade, not $tree"
+              exit 1
+            fi
+            sha=$(gh api "repos/$GH_REPO/git/commits" -f message="$title" -f tree="$tree" -f "parents[]=$base" --jq .sha)
+            if [ -n "$head" ]; then
+              gh api -X PATCH "repos/$GH_REPO/git/refs/heads/$BRANCH" -f sha="$sha" -F force=true --silent
+            else
+              gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$sha" --silent
+            fi
+          fi
+
+          {
+            # shellcheck disable=SC2016 # Markdown, not a command
+            printf 'Moves what is behind to its latest release with `sdo upgrade`:\n\n'
+            sed 's/^/    /' "$OUT/behind.txt"
+            printf '\nIt compiles, and is merged once its checks pass. The checks do not see how a page looks, which a release of koan-kit-web can change.\n\n'
+            printf 'What each release changes: [askamastar](https://github.com/radiosilence/askamastar/releases), [askama_datastar](https://github.com/radiosilence/askama-datastar/releases), [koan-kit-web](https://github.com/radiosilence/koan/blob/main/koan-kit-web/CHANGELOG.md), [sando](https://github.com/radiosilence/sando/releases).\n\n'
+            printf 'A commit pushed to this branch by anyone else stops the job from changing or merging it.\n'
+          } > body.md
+          if [ "$state" = OPEN ]; then
+            number=$(jq .number <<< "$last")
+            gh api -X PATCH "repos/$GH_REPO/pulls/$number" -f title="$title" -F body=@body.md --silent
+          else
+            number=$(gh api "repos/$GH_REPO/pulls" -f title="$title" -f head="$BRANCH" -f base=main -F body=@body.md --jq .number)
+          fi
+          echo "#$number at $sha"
+          { echo "number=$number"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
+      # The repository may require no check, so GitHub's auto-merge would not
+      # wait for any. Jobs are listed only as they start, so every workflow run
+      # of the commit has to have ended as well.
+      - name: Wait for the checks
+        id: checks
+        if: steps.pr.outputs.sha != ''
+        env:
+          CHECK: ${{ inputs.check }}
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          states() {
+            gh api --paginate "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '.workflow_runs[] | {kind: "workflow", name, status, conclusion}' &&
+              gh api --paginate "repos/$GH_REPO/commits/$SHA/check-runs?per_page=100" \
+                --jq '.check_runs[] | {kind: "check", name, status, conclusion}' &&
+              gh api --paginate "repos/$GH_REPO/commits/$SHA/statuses?per_page=100" --jq '.[]' |
+              jq -s 'group_by(.context)[] | max_by(.id) | {kind: "status", name: .context,
+                status: (if .state == "pending" then "pending" else "completed" end), conclusion: .state}'
+          }
+          deadline=$((SECONDS + 3600))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if states > states.json; then
+              failed=$(jq -rs 'map(select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not)) | .name) | unique | join(", ")' states.json)
+              if [ -n "$failed" ]; then
+                echo "::warning::not merged, since these did not pass: $failed"
+                exit 0
+              fi
+              if jq -es 'all(.status == "completed") and any(.kind == "check" and .name == env.CHECK and .conclusion == "success")' states.json > /dev/null; then
+                echo "passed=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            sleep 30
+          done
+          jq -r '"\(.kind) \(.name): \(.status)"' states.json
+          echo "::error::not merged, since $CHECK did not pass within an hour, or something else is still running"
+          exit 1
+      # The first token lasts an hour.
+      - name: Take a new token to merge with
+        id: merge
+        if: steps.checks.outputs.passed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+      # `sha` has GitHub refuse if the branch is no longer at the commit whose
+      # checks passed.
+      - name: Merge
+        if: steps.checks.outputs.passed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.merge.outputs.token }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          gh api -X PUT "repos/$GH_REPO/pulls/$NUMBER/merge" -f merge_method=squash -f sha="$SHA" --jq .message
+          gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$BRANCH" --silent
