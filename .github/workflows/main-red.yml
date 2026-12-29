@@ -46,10 +46,11 @@ jobs:
               echo "#$issue is already open"
               exit 0
             fi
+            # A job GitHub found no runner for is cancelled, and fails the run.
             jobs=$(gh run view "$RUN_ID" --json jobs \
-              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | "- [\(.name)](\(.url))"')
+              --jq '.jobs[] | select(.conclusion | IN("failure", "timed_out", "cancelled")) | "- [\(.name)](\(.url)): \(.conclusion)"')
             gh label create main-red --color B60205 --description "main is failing" --force
-            printf '%s failed on main at %s: %s\n\nFailed jobs:\n\n%s\n\nThis issue closes when main passes.\n' \
+            printf '%s failed on main at %s: %s\n\nJobs that did not pass:\n\n%s\n\nThis issue closes when main passes.\n' \
               "$WORKFLOW" "$SHA" "$RUN_URL" "$jobs" |
               gh issue create --title "main is failing: $WORKFLOW" --label main-red --body-file -
             ;;
