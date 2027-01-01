@@ -40,15 +40,15 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
       - name: Set up OPS
         run: curl https://ops.city/get.sh -sSfL | sh
       - name: Set OPS environment variables
         run: |
           echo "OPS_DIR=$HOME/.ops" >> "$GITHUB_ENV"
           echo "$HOME/.ops/bin" >> "$GITHUB_PATH"
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
       - name: Create AMI
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
@@ -64,19 +64,19 @@ jobs:
           AMI_ID=$(make image-get-aws | jq -r '.ID')
           echo "TF_VAR_ami_id=\"$AMI_ID\"" >> "$GITHUB_ENV"
       - name: Upload Configuration
-        uses: hashicorp/tfc-workflows-github/actions/upload-configuration@4c569ffb1a0f1bf0daf00539abb505bcd246748a # v1.0.0
+        uses: hashicorp/tfc-workflows-github/actions/upload-configuration@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
         id: apply-upload
         with:
           workspace: ${{ inputs.tf_workspace }}
           directory: ${{ inputs.tf_config_directory }}
       - name: Create Apply Run
-        uses: hashicorp/tfc-workflows-github/actions/create-run@4c569ffb1a0f1bf0daf00539abb505bcd246748a # v1.0.0
+        uses: hashicorp/tfc-workflows-github/actions/create-run@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
         id: create-run
         with:
           workspace: ${{ inputs.tf_workspace }}
           configuration_version: ${{ steps.apply-upload.outputs.configuration_version_id }}
       - name: Apply
-        uses: hashicorp/tfc-workflows-github/actions/apply-run@4c569ffb1a0f1bf0daf00539abb505bcd246748a # v1.0.0
+        uses: hashicorp/tfc-workflows-github/actions/apply-run@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
         if: fromJSON(steps.create-run.outputs.payload).data.attributes.actions.IsConfirmable
         id: apply
         with:
